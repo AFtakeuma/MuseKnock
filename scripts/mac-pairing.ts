@@ -51,7 +51,7 @@ export async function pairMac(
         report('Open service ' + message.service + ', then write to the MuseKnock verification characteristic ' + message.characteristic + '.')
         report('Choose Write with response. Enter this one-time value as hex bytes or as UTF-8 text: ' + message.proof.toUpperCase())
       } else if ('verified' in message) {
-        report('Phone verified. Disconnect the Bluetooth reader, then open Muse → Settings → Devices → Allow community devices → Add Device. Select the same gadget directly from the list. At the Wi-Fi list, select “Use current connection”.')
+        report('Phone verified. Disconnect the Bluetooth reader, then open Muse → Settings → Devices → Allow community devices → Add Device. Select the same gadget directly from the list. When Muse asks for confirmation, approve it with Allow in the dialog on this Mac (no Wi-Fi selection is needed). Wait for confirmation that pairing was saved in your Worker.')
       } else if ('progress' in message) {
         report(message.progress === 'unrecognized'
           ? 'Mac could not match the connection to the selected iPhone. Check its Bluetooth address and system pairing. If macOS cannot resolve the bond, use the one-time code option (--no-direct).'

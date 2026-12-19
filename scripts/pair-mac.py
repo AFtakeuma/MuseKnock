@@ -23,10 +23,9 @@ from musegadget.ble_framing import CHUNK_STAGGER_S, ChunkAssembler
 from musegadget.ble_setup import ProvisionFailed
 from musegadget.identity import Identity
 from musegadget.network import is_online
-from musegadget.pairing import PairingSession
 
 from mgcommands import GadgetCommands
-from press_pairing import CompletionFragment, MacSetupController, PressPairingSession, PressSetupController
+from press_pairing import CompletionFragment, PressPairingSession, PressSetupController
 
 SERVICE = "7fdd3d1c-38ea-46cf-8b46-314ecf5f240c"
 RX = "4d593029-28a2-4a6e-a1f0-3c2d5e8f9b01"
@@ -100,7 +99,9 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         self.central = None
         self.direct = direct
         self.phone_address = phone_address
-        self.commands = GadgetCommands() if direct else None
+        # Both modes publish mgcommands and use the Mac press approval (upstream PR #6).
+        # "direct" only selects how the iPhone is verified: the OS bond, or the one-time code.
+        self.commands = GadgetCommands()
         self.publishing = set()
         self.approval = None
         self.owner_id = None
@@ -114,15 +115,15 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         self.discovery = ChunkAssembler()
         self.packet_length = 20
         self.last_notification = b""
-        session = PressPairingSession if direct else PairingSession
-        controller = PressSetupController if direct else MacSetupController
-        options = {"request_press": self.request_press} if direct else {}
-        self.controller = controller(
-            pairing=session(node_id=node, device_id=identity.device_id,
+        self.diag_request_at = None
+        self.diag_fragments = 0
+        self.diag_blocked = False
+        self.controller = PressSetupController(
+            request_press=self.request_press,
+            pairing=PressPairingSession(node_id=node, device_id=identity.device_id,
                                    mac=identity.mac, firmware_version="1.0.0", sdk_token=sdk),
             identity=identity, version="1.0.0", transport=self, network=Network(),
             provision=self.provision,
-            **options,
         )
 
     @objc.python_method
@@ -170,9 +171,9 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
             uuid(TX), (CB.CBCharacteristicPropertyRead | CB.CBCharacteristicPropertyNotifyEncryptionRequired) if self.direct
             else (CB.CBCharacteristicPropertyRead | CB.CBCharacteristicPropertyNotify),
             None, CB.CBAttributePermissionsReadEncryptionRequired if self.direct else CB.CBAttributePermissionsReadable)
+        self.publishing = {service.UUID(), self.commands.service.UUID()}
         if self.direct:
             service.setCharacteristics_([self.rx, self.tx])
-            self.publishing = {service.UUID(), self.commands.service.UUID()}
             manager.addService_(service)
             manager.addService_(self.commands.service)
             return
@@ -183,6 +184,7 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         self.verify_char.setDescriptors_([description])
         service.setCharacteristics_([self.rx, self.tx, self.verify_char])
         manager.addService_(service)
+        manager.addService_(self.commands.service)
 
     def peripheralManager_didAddService_error_(self, manager, service, error):
         if error:
@@ -190,10 +192,9 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
             return
         if self.stopped:
             return
-        if self.direct:
-            self.publishing.discard(service.UUID())
-            if self.publishing:
-                return
+        self.publishing.discard(service.UUID())
+        if self.publishing:
+            return
         self.advertise(manager)
 
     @objc.python_method
@@ -239,6 +240,7 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
             self.pending = None
             self.next_notification_at = 0.0
             self.last_notification = b""
+            self.diag_log("release")
             while not self.outbox.empty():
                 self.outbox.get_nowait()
             if self.provisioning.is_set():
@@ -304,12 +306,15 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         if not isinstance(message, dict):
             return
         action = message.get("action")
-        if self.direct and action == "pairing_client_hello":
+        if action == "pairing_client_hello":
             self.cancel_approval()
-        if self.direct and action not in ("get_device_info", "pairing_client_hello", "pairing_encrypted"):
+        if action not in ("get_device_info", "pairing_client_hello", "pairing_encrypted"):
             return
         if action in ("get_device_info", "wifi_scan", "pairing_client_hello"):
             emit(progress={"get_device_info": "identity", "wifi_scan": "scan", "pairing_client_hello": "handshake"}[action])
+        self.diag_request_at = time.monotonic()
+        self.diag_fragments = 0
+        self.diag_blocked = False
         self.controller.handle_message(raw)
 
     @objc.python_method
@@ -327,6 +332,20 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
             if dialog.poll() is None:
                 dialog.terminate()
             dialog.wait()
+
+    @objc.python_method
+    def diag_log(self, event, length=None, ok=None):
+        # Diagnostics only: elapsed time, lengths, counts and outcomes. Never payload bytes.
+        if self.diag_request_at is None:
+            return
+        elapsed = int((time.monotonic() - self.diag_request_at) * 1000)
+        parts = ["notify", event, "elapsed_ms=" + str(elapsed)]
+        if length is not None:
+            parts.append("len=" + str(length))
+        parts.append("count=" + str(self.diag_fragments))
+        if ok is not None:
+            parts.append("ok=" + ("true" if ok else "false"))
+        print(" ".join(parts), file=sys.stderr, flush=True)
 
     @objc.python_method
     def flush(self):
@@ -361,9 +380,16 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
                     self.stopped = "The pairing session expired before the completion notification was sent."
                     return
                 packet = fragment.data
-            if not self.manager.updateValue_forCharacteristic_onSubscribedCentrals_(
-                    packet, self.tx, [self.central]):
+            accepted = self.manager.updateValue_forCharacteristic_onSubscribedCentrals_(
+                packet, self.tx, [self.central])
+            if not accepted:
+                if not self.diag_blocked:
+                    self.diag_blocked = True
+                    self.diag_log("fragment", len(packet), False)
                 return
+            self.diag_blocked = False
+            self.diag_fragments += 1
+            self.diag_log("fragment", len(packet), True)
             if isinstance(fragment, CompletionFragment) and fragment.last:
                 self.completed.set()
             self.last_notification = packet
