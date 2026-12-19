@@ -161,12 +161,15 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
             return
         uuid = CB.CBUUID.UUIDWithString_
         service = CB.CBMutableService.alloc().initWithType_primary_(uuid(SERVICE), True)
+        # Direct pairing relies on the OS bond; the one-time code mode (--no-direct) is
+        # authorized by the verification code and app-layer encryption, like the upstream SDK.
         self.rx = CB.CBMutableCharacteristic.alloc().initWithType_properties_value_permissions_(
             uuid(RX), CB.CBCharacteristicPropertyWrite | CB.CBCharacteristicPropertyWriteWithoutResponse,
-            None, CB.CBAttributePermissionsWriteEncryptionRequired)
+            None, CB.CBAttributePermissionsWriteEncryptionRequired if self.direct else CB.CBAttributePermissionsWriteable)
         self.tx = CB.CBMutableCharacteristic.alloc().initWithType_properties_value_permissions_(
-            uuid(TX), CB.CBCharacteristicPropertyRead | CB.CBCharacteristicPropertyNotifyEncryptionRequired,
-            None, CB.CBAttributePermissionsReadEncryptionRequired)
+            uuid(TX), (CB.CBCharacteristicPropertyRead | CB.CBCharacteristicPropertyNotifyEncryptionRequired) if self.direct
+            else (CB.CBCharacteristicPropertyRead | CB.CBCharacteristicPropertyNotify),
+            None, CB.CBAttributePermissionsReadEncryptionRequired if self.direct else CB.CBAttributePermissionsReadable)
         if self.direct:
             service.setCharacteristics_([self.rx, self.tx])
             self.publishing = {service.UUID(), self.commands.service.UUID()}
@@ -174,7 +177,7 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
             manager.addService_(self.commands.service)
             return
         self.verify_char = CB.CBMutableCharacteristic.alloc().initWithType_properties_value_permissions_(
-            uuid(VERIFY), CB.CBCharacteristicPropertyWrite, None, CB.CBAttributePermissionsWriteEncryptionRequired)
+            uuid(VERIFY), CB.CBCharacteristicPropertyWrite, None, CB.CBAttributePermissionsWriteable)
         description = CB.CBMutableDescriptor.alloc().initWithType_value_(
             uuid(CB.CBUUIDCharacteristicUserDescriptionString), "MuseKnock verification")
         self.verify_char.setDescriptors_([description])

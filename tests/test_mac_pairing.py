@@ -167,14 +167,14 @@ class MacPairingTest(unittest.TestCase):
         self.assertEqual(self.write(self.phone, self.radio.rx, b'{"action":"get_device_info"}'), CB.CBATTErrorSuccess)
         self.assertEqual(received, [b'{"action":"get_device_info"}'])
 
-    def test_proof_characteristic_requires_an_encrypted_write_with_response(self):
+    def test_proof_characteristic_accepts_a_write_with_response_without_ble_encryption(self):
         services = []
         self.radio.peripheralManagerDidUpdateState_(SimpleNamespace(state=lambda: CB.CBManagerStatePoweredOn,
                                                                     addService_=services.append))
         characteristic, = [item for item in services[0].characteristics()
                            if item.UUID().UUIDString().lower() == module["VERIFY"]]
         self.assertEqual(characteristic.properties(), CB.CBCharacteristicPropertyWrite)
-        self.assertEqual(characteristic.permissions(), CB.CBAttributePermissionsWriteEncryptionRequired)
+        self.assertEqual(characteristic.permissions(), CB.CBAttributePermissionsWriteable)
         self.assertEqual(characteristic.descriptors()[0].value(), "MuseKnock verification")
 
     def start_press_session(self):
