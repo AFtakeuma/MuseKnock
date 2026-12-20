@@ -50,6 +50,40 @@ app.post(
   customWebhook,
 )
 
+// 読み取り専用: 配信結果のメタ情報一覧（本文・秘密情報は返さない）。認証は既存の HOOK_TOKEN / MCP_TOKEN / MCP_ADMIN_TOKEN。
+app.get('/v1/deliveries', checkTokenRoles, async (c) => {
+  c.header('Cache-Control', 'no-store')
+  const auth = c.req.header('Authorization') ?? ''
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : ''
+  const checks = !!token
+    ? await Promise.all([matches(token, c.env.HOOK_TOKEN), matches(token, c.env.MCP_TOKEN), matches(token, c.env.MCP_ADMIN_TOKEN)])
+    : []
+  const ok = checks.some(Boolean)
+  if (!ok) return c.text('Unauthorized', 401)
+  const q = c.req.query()
+  const sinceRaw = q.since ? (/^\d+$/.test(q.since) ? Number(q.since) : Date.parse(q.since)) : 0
+  const limit = q.limit ? Number(q.limit) : 200
+  const deliveries = await inbox(c.env).listDeliveries({
+    since: Number.isFinite(sinceRaw) ? sinceRaw : 0,
+    limit: Number.isFinite(limit) ? limit : 200,
+    source: q.source || undefined,
+  })
+  return c.json({
+    ok: true,
+    deliveries: deliveries.map((d) => ({
+      id: d.id,
+      key: d.key,
+      source: d.source,
+      type: d.type,
+      state: d.state,
+      outcome: d.outcome,
+      reason: d.reason,
+      created_at: new Date(d.createdAt).toISOString(),
+      started_at: d.startedAt ? new Date(d.startedAt).toISOString() : null,
+    })),
+  })
+})
+
 const pairingInput = museDeviceSchema.omit({ access: true }).extend({
   replaces: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 }).strict()

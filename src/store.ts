@@ -440,6 +440,27 @@ export class DeliveryQueue {
     return reason ? { ...status, reason } : status
   }
 
+  // 読み取り専用: 配信結果のメタ情報一覧（本文 text・宛先・セッションは返さない）
+  listDeliveries(opts: { since?: number; limit?: number; source?: string } = {}) {
+    this.prune(Date.now())
+    const limit = Math.max(1, Math.min(1000, Math.floor(opts.limit ?? 200)))
+    const since = Number.isFinite(opts.since) ? (opts.since as number) : 0
+    const rows = this.sql
+      .exec<{
+        id: string; key: string; source: string; type: string; state: State; outcome: string | null
+        reason: string | null; createdAt: number; startedAt: number | null
+      }>(
+        `SELECT id, key, source, type, state, outcome,
+           CASE WHEN state = 'queued' AND destination IS NOT ? THEN 'destination_changed' ELSE reason END AS reason,
+           createdAt, startedAt
+         FROM events WHERE createdAt >= ? AND (? IS NULL OR source = ?)
+         ORDER BY createdAt DESC LIMIT ?`,
+        this.destination, since, opts.source ?? null, opts.source ?? null, limit,
+      )
+      .toArray()
+    return rows.map((r) => ({ ...r, outcome: r.outcome ?? null, reason: r.reason ?? null }))
+  }
+
   breakerStatus(): BreakerStatus {
     return this.breaker?.status() ?? { state: 'disabled' }
   }
