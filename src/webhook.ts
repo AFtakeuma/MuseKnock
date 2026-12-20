@@ -3,6 +3,13 @@ import { HTTPException } from 'hono/http-exception'
 import { identifier } from './identifiers.ts'
 import type { Inbox, MuseBindings } from './inbox.ts'
 
+function parseSideChatNameHeader(raw: string | undefined): string | undefined {
+  const name = raw?.trim()
+  if (!name) return undefined
+  if (!identifier.test(name)) return ''
+  return name
+}
+
 export type WorkerEnv = {
   Bindings: MuseBindings & {
     INBOX: DurableObjectNamespace<Inbox>
@@ -54,7 +61,12 @@ export const customWebhook: Handler<WorkerEnv> = async (c) => {
   if (!text.trim()) return c.text('Empty event', 400)
   if (new TextEncoder().encode(text).length > 32 * 1024) return c.text('Event too large', 413)
   const parentId = c.req.header('X-MuseKnock-Parent')?.toLowerCase()
-  const receipt = await inbox(c.env).enqueue({ source: 'custom', key, type, text, parentId })
+  const sideChatName = parseSideChatNameHeader(c.req.header('X-MuseKnock-Side-Chat-Name'))
+  if (sideChatName === '') return c.text('Invalid X-MuseKnock-Side-Chat-Name', 400)
+  const receipt = await inbox(c.env).enqueue({
+    source: 'custom', key, type, text, parentId,
+    ...(sideChatName ? { sideChatName } : {}),
+  })
   if ('invalidBreaker' in receipt) return c.text('Correct CIRCUIT_BREAKER and retry', 503)
   if ('credentialStorageUnavailable' in receipt)
     return c.text('Credential storage is unavailable', 503)

@@ -611,6 +611,25 @@ test('a retraction suppresses pending, retried and late messages from its source
   assert.equal((await call('claim')).id, other.id)
 })
 
+test('enqueue routes to named side chat from sideChatName, falling back to active', async () => {
+  const call = inbox('side-chat-routing')
+  await call('registerSideChat', 'secretary', 'sec-room', 'vm-a')
+  await call('registerSideChat', 'browser', 'browser-room', 'vm-a')
+  await call('setActiveSideChat', 'secretary')
+  const toBrowser = await call('enqueue', { ...event('browser-job'), sideChatName: 'browser' })
+  const browserClaim = await call('claim')
+  assert.equal(browserClaim.sessionId, 'browser-room')
+  await call('finish', toBrowser.id, browserClaim.attempt, 'sent')
+  const toActive = await call('enqueue', event('secretary-job'))
+  const secretaryClaim = await call('claim')
+  assert.equal(secretaryClaim.sessionId, 'sec-room')
+  await call('finish', toActive.id, secretaryClaim.attempt, 'sent')
+  const unknown = await call('enqueue', { ...event('fallback-job'), sideChatName: 'missing' })
+  const fallbackClaim = await call('claim')
+  assert.equal(fallbackClaim.sessionId, 'sec-room')
+  await call('finish', unknown.id, fallbackClaim.attempt, 'sent')
+})
+
 test('grouped provider callbacks share one delivery attempt through restart and expire with its receipt', async () => {
   const call = await registeredInbox('grouped-callbacks')
   await call('reopen', 'device-a', '{"maxAttempts":3,"maxAttemptsPerSource":3}')
