@@ -48,8 +48,14 @@ class MacPairingTest(unittest.TestCase):
 
     def test_advertisement_leaves_room_for_the_full_discovery_name(self):
         advertisements = []
-        manager = SimpleNamespace(startAdvertising_=advertisements.append)
-        self.radio.peripheralManager_didAddService_error_(manager, object(), None)
+        services = []
+        manager = SimpleNamespace(startAdvertising_=advertisements.append, state=lambda: CB.CBManagerStatePoweredOn,
+                                  addService_=services.append)
+        self.radio.peripheralManagerDidUpdateState_(manager)
+        self.assertEqual(len(services), 2)
+        self.radio.peripheralManager_didAddService_error_(manager, services[0], None)
+        self.assertEqual(advertisements, [])
+        self.radio.peripheralManager_didAddService_error_(manager, services[1], None)
         self.assertEqual(advertisements, [{CB.CBAdvertisementDataLocalNameKey: self.radio.name}])
 
     def test_direct_preserves_full_advertised_name_on_start_and_reconnect(self):
@@ -167,14 +173,14 @@ class MacPairingTest(unittest.TestCase):
         self.assertEqual(self.write(self.phone, self.radio.rx, b'{"action":"get_device_info"}'), CB.CBATTErrorSuccess)
         self.assertEqual(received, [b'{"action":"get_device_info"}'])
 
-    def test_proof_characteristic_requires_an_encrypted_write_with_response(self):
+    def test_proof_characteristic_accepts_a_write_with_response_without_ble_encryption(self):
         services = []
         self.radio.peripheralManagerDidUpdateState_(SimpleNamespace(state=lambda: CB.CBManagerStatePoweredOn,
                                                                     addService_=services.append))
         characteristic, = [item for item in services[0].characteristics()
                            if item.UUID().UUIDString().lower() == module["VERIFY"]]
         self.assertEqual(characteristic.properties(), CB.CBCharacteristicPropertyWrite)
-        self.assertEqual(characteristic.permissions(), CB.CBAttributePermissionsWriteEncryptionRequired)
+        self.assertEqual(characteristic.permissions(), CB.CBAttributePermissionsWriteable)
         self.assertEqual(characteristic.descriptors()[0].value(), "MuseKnock verification")
 
     def start_press_session(self):
@@ -471,6 +477,212 @@ class MacPairingTest(unittest.TestCase):
         with contextlib.redirect_stdout(out), self.assertRaises(module["ProvisionFailed"]):
             self.radio.provision(SimpleNamespace(refresh_token="fixture-refresh"), lambda save: save())
         self.assertEqual(out.getvalue(), "")
+
+    # --no-direct (one-time code) combined with the upstream PR #6 capability and Mac approval.
+
+    def start_code_press_session(self):
+        self.radio.configure("homelink-000001", "fixture-sdk")
+        self.radio.rx = SimpleNamespace(UUID=lambda: "rx")
+        self.radio.tx = SimpleNamespace(UUID=lambda: "tx")
+        self.radio.verify_char = SimpleNamespace(UUID=lambda: "verify")
+        code = bytes.fromhex(self.displayed_code())
+        self.assertEqual(self.write(self.phone, self.radio.verify_char, code), CB.CBATTErrorSuccess)
+        self.subscribe(self.phone)
+        self.assertEqual(self.radio.central, self.phone)
+        pairing = self.radio.controller._pairing
+        self.assertIsInstance(pairing, module["PressPairingSession"])
+        self.assertIsInstance(self.radio.controller, module["PressSetupController"])
+        self.assertEqual(pairing.device_info()["pairing_policy"], "confirm_press")
+        pairing._generate_key = lambda: ec.derive_private_key(2, ec.SECP256R1())
+        pairing._random_bytes = lambda size: b64url_decode("EBESExQVFhcYGRobHB0eHw")
+        hello = {"action": "pairing_client_hello", "version": 5, "pairing_auth": "none",
+                 "pairing_policy": "confirm_press", "mobile_pub": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+                 "mobile_nonce": "AAECAwQFBgcICQoLDA0ODw"}
+        self.hello = json.dumps(hello).encode()
+        self.radio.inspect_discovery(self.hello)
+        assembler = module["ChunkAssembler"]()
+        while not self.radio.outbox.empty():
+            raw = assembler.feed(self.radio.outbox.get_nowait())
+        ready = json.loads(raw)
+        self.assertEqual(ready["pairing_policy"], "confirm_press")
+        return {"action": "pairing_encrypted", "session_id": ready["session_id"],
+                "counter": "0", "ciphertext": "LO2pD7qlezotlO0Ouabt8DJxV9hOKXgbwZIOrDoxNh-MouF8", "tag": "WLUUWnL6UoWRaJ5Wd5jXhw"}
+
+    def test_no_direct_publishes_mgcommands_and_verification_without_ble_encryption(self):
+        services = {}
+        self.manager.state = lambda: CB.CBManagerStatePoweredOn
+        self.manager.addService_ = lambda service: services.update({service.UUID().UUIDString().upper(): service})
+        advertisements = []
+        self.manager.startAdvertising_ = advertisements.append
+        self.radio.peripheralManagerDidUpdateState_(self.manager)
+        self.assertEqual(set(services), {module["SERVICE"].upper(), "65E6635D-174A-4AF0-805E-D1EDED7C2A63"})
+        link = services[module["SERVICE"].upper()]
+        chars = {c.UUID().UUIDString().lower(): c for c in link.characteristics()}
+        self.assertEqual(set(chars), {module["RX"], module["TX"], module["VERIFY"]})
+        for name in (module["RX"], module["TX"], module["VERIFY"]):
+            self.assertFalse(chars[name].properties() & (CB.CBCharacteristicPropertyNotifyEncryptionRequired))
+            self.assertNotIn(chars[name].permissions(), (CB.CBAttributePermissionsReadEncryptionRequired,
+                                                         CB.CBAttributePermissionsWriteEncryptionRequired))
+        info = self.radio.controller.device_info()
+        self.assertEqual(info["mgcommands"], 1)
+        self.assertEqual(info["wifi"], "none")
+        self.assertEqual(info["pairing_policy"], "confirm_press")
+        self.assertNotIn("sdk_token", info)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            for service in services.values():
+                self.radio.peripheralManager_didAddService_error_(self.manager, service, None)
+                if len(advertisements) == 0:
+                    continue
+            self.assertEqual(len(advertisements), 1)
+            self.radio.peripheralManagerDidStartAdvertising_error_(self.manager, None)
+        event = json.loads(output.getvalue())
+        self.assertEqual(event["characteristic"], module["VERIFY"])
+        self.assertRegex(event["proof"], "^[a-f0-9]{16}$")
+
+    def test_no_direct_keeps_the_one_time_code_and_owner_before_approval(self):
+        # Unverified phones cannot subscribe, write, or use mgcommands writes.
+        self.subscribe(self.other)
+        self.assertIsNone(self.radio.central)
+        code = self.displayed_code()
+        self.assertEqual(self.write(self.other, self.radio.verify_char, b"0000000000000000"),
+                         CB.CBATTErrorInsufficientAuthorization)
+        self.assertEqual(self.write(self.phone, self.radio.verify_char, code.encode()), CB.CBATTErrorSuccess)
+        self.assertIsNone(self.radio.proof)
+        self.assertEqual(self.write(self.phone, self.radio.verify_char, code.encode()),
+                         CB.CBATTErrorInsufficientAuthorization)
+        self.subscribe(self.other)
+        self.assertIsNone(self.radio.central)
+        self.assertEqual(self.write(self.other, self.radio.rx, b'{}'), CB.CBATTErrorInsufficientAuthorization)
+
+    def test_no_direct_press_requires_mac_allow(self):
+        for decision in (0, 1):
+            with self.subTest(decision=decision):
+                finished = self.start_code_press_session()
+                dialog = SimpleNamespace(poll=lambda: decision)
+                with patch.dict(module["Radio"].flush.__globals__, confirm_phone=lambda name: dialog):
+                    self.radio.inspect_discovery(json.dumps(finished).encode())
+                self.assertIsNotNone(self.radio.approval)
+                self.assertFalse(self.radio.controller._pairing.confirmed)
+                self.assertEqual(self.radio.controller._pairing.mark_provisioning(), 0)
+                self.radio.manager = SimpleNamespace(updateValue_forCharacteristic_onSubscribedCentrals_=lambda *a: True)
+                self.radio.flush()
+                self.assertEqual(self.radio.controller._pairing.confirmed, decision == 0)
+                self.assertEqual(bool(self.radio.controller._pairing.mark_provisioning()), decision == 0)
+                if decision == 0:
+                    self.assertEqual(self.radio.owner_id, self.phone.identifier())
+                else:
+                    self.assertIsNotNone(self.radio.stopped)
+
+    def test_no_direct_pending_dialog_does_not_confirm_without_allow(self):
+        finished = self.start_code_press_session()
+        dialog = SimpleNamespace(poll=lambda: None)
+        with patch.dict(module["Radio"].flush.__globals__, confirm_phone=lambda name: dialog):
+            self.radio.inspect_discovery(json.dumps(finished).encode())
+        self.radio.manager = SimpleNamespace(updateValue_forCharacteristic_onSubscribedCentrals_=lambda *a: True)
+        self.radio.flush()
+        self.assertIsNotNone(self.radio.approval)
+        self.assertFalse(self.radio.controller._pairing.confirmed)
+        self.assertEqual(self.radio.controller._pairing.mark_provisioning(), 0)
+
+    def test_no_direct_other_phone_cannot_finish_or_approve(self):
+        finished = self.start_code_press_session()
+        opened = []
+        with patch.dict(module["Radio"].flush.__globals__, confirm_phone=lambda name: opened.append(name)):
+            self.assertEqual(self.write(self.other, self.radio.rx, json.dumps(finished).encode()),
+                             CB.CBATTErrorInsufficientAuthorization)
+        self.assertEqual(opened, [])
+        self.assertIsNone(self.radio.approval)
+        self.assertFalse(self.radio.controller._pairing.confirmed)
+        self.subscribe(self.other)
+        self.assertEqual(self.radio.central, self.phone)
+
+    def test_no_direct_disconnect_discards_pending_approval(self):
+        finished = self.start_code_press_session()
+        terminated = []
+        dialog = SimpleNamespace(poll=lambda: None, terminate=lambda: terminated.append(True), wait=lambda: 0)
+        with patch.dict(module["Radio"].flush.__globals__, confirm_phone=lambda name: dialog):
+            self.radio.inspect_discovery(json.dumps(finished).encode())
+            self.assertIsNotNone(self.radio.approval)
+            self.disconnect(self.phone)
+            self.subscribe(self.other)
+            self.radio.manager = SimpleNamespace(updateValue_forCharacteristic_onSubscribedCentrals_=lambda *a: True)
+            self.radio.flush()
+        self.assertEqual(terminated, [True])
+        self.assertIsNone(self.radio.approval)
+        self.assertFalse(self.radio.controller._pairing.confirmed)
+        self.assertIsNone(self.radio.central)
+        self.assertEqual(self.radio.owner_id, self.phone.identifier())
+
+    def test_no_direct_new_hello_discards_pending_approval(self):
+        finished = self.start_code_press_session()
+        terminated = []
+        dialog = SimpleNamespace(poll=lambda: None, terminate=lambda: terminated.append(True), wait=lambda: 0)
+        with patch.dict(module["Radio"].flush.__globals__, confirm_phone=lambda name: dialog):
+            self.radio.inspect_discovery(json.dumps(finished).encode())
+            self.assertIsNotNone(self.radio.approval)
+            self.radio.inspect_discovery(self.hello)
+            self.radio.manager = SimpleNamespace(updateValue_forCharacteristic_onSubscribedCentrals_=lambda *a: True)
+            self.radio.flush()
+        self.assertEqual(terminated, [True])
+        self.assertIsNone(self.radio.approval)
+        self.assertFalse(self.radio.controller._pairing.confirmed)
+
+    def test_no_direct_provision_waits_for_worker_ack_before_auth_ok(self):
+        for reply, expected in (("saved\n", "auth_ok"), ("", "error_auth_failed")):
+            with self.subTest(reply=reply):
+                finished = self.start_code_press_session()
+                controller = self.radio.controller
+                pairing = controller._pairing
+                generation = pairing.handle_client_finished(json.loads(pairing.decrypt(finished)))
+                self.assertTrue(pairing.press(generation))
+                waiting, release, answered = threading.Event(), threading.Event(), threading.Event()
+                responses = []
+
+                def receive_ack():
+                    waiting.set()
+                    release.wait(2)
+                    return reply
+
+                def status(value, generation):
+                    responses.append(value)
+                    answered.set()
+
+                controller.send_status = status
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
+                        patch.object(sys, "stdin", SimpleNamespace(readline=receive_ack)):
+                    controller.handle_message(b'{"action":"provision_v2","token_type":"device",'
+                                              b'"access_token":"fixture-access","refresh_token":"fixture-refresh"}',
+                                              decrypted=True)
+                    self.assertTrue(waiting.wait(2))
+                    self.assertEqual(responses, [])
+                    release.set()
+                    self.assertTrue(answered.wait(2))
+                    self.assertEqual(responses, [expected])
+
+    def test_notification_diagnostics_log_only_timing_length_count_and_outcome(self):
+        self.radio.central = self.phone
+        self.radio.controller._network = SimpleNamespace(is_online=lambda: True)
+        outcomes = iter([False, True])
+        self.radio.manager = SimpleNamespace(
+            updateValue_forCharacteristic_onSubscribedCentrals_=lambda *a: next(outcomes, True))
+        err = io.StringIO()
+        now = [0.0]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), patch.object(
+                module["time"], "monotonic", side_effect=lambda: now[0]):
+            self.radio.inspect_discovery(b'{"action":"get_device_info"}')
+            for _ in range(40):
+                self.radio.flush()
+                now[0] += 0.05
+                if self.radio.pending is None and self.radio.outbox.empty():
+                    break
+        lines = err.getvalue().splitlines()
+        self.assertGreater(len(lines), 1)
+        for line in lines:
+            self.assertRegex(line, r"^notify fragment elapsed_ms=\d+ len=\d+ count=\d+ ok=(true|false)$")
+        self.assertIn("ok=false", lines[0])
+        self.assertNotIn("homelink", err.getvalue())
+        self.assertNotIn("fixture", err.getvalue())
 
 
 if __name__ == "__main__":
