@@ -6,6 +6,8 @@ export type HookEvent = Omit<Delivery, 'id'> & {
   parentId?: string
   messageId?: string
   coalesceKey?: string
+  /** MuseKnock 登録名。無い・未登録なら active サイドチャットへフォールバック */
+  sideChatName?: string
 }
 type State = 'queued' | 'sending' | 'sent' | 'unknown' | 'suppressed' | 'expired'
 type Receipt =
@@ -154,6 +156,16 @@ export class DeliveryQueue {
     ).toArray()[0]
   }
 
+  /** 登録名があればその chat、無ければ active。どちらも無ければ undefined */
+  resolveSideChatTarget(sideChatName?: string): SideChatTarget | undefined {
+    const named = sideChatName?.trim()
+    if (named) {
+      const chat = this.getSideChat(named)
+      if (chat) return chat
+    }
+    return this.getActiveSideChat()
+  }
+
   listSideChats(): SideChats {
     const chats = this.sql.exec<SideChat>(
       'SELECT name, sessionId FROM side_chats WHERE destination = ? ORDER BY name', this.destination,
@@ -229,7 +241,7 @@ export class DeliveryQueue {
         if (grouped) return { ...grouped, duplicate: true }
       }
 
-      const target = this.getActiveSideChat()
+      const target = this.resolveSideChatTarget(event.sideChatName)
       if (!target) return { noDestination: true }
 
       const { count } = this.sql
