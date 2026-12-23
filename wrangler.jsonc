@@ -1,6 +1,8 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "museknock-1sign",
+  // 実行ログ（Workers Logs）。設定に無いと次のデプロイでオフに戻るおそれがあるため固定する（hq#1911）
+  "observability": { "enabled": true },
   "keep_vars": true,
   "main": "src/index.ts",
   "compatibility_date": "2026-11-19",
