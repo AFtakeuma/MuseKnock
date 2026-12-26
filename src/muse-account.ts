@@ -1,8 +1,9 @@
 import { z } from 'zod'
+import { fetchVmsHostMatchesTarget, NOISE_UPGRADE_TARGET_HOST } from './link/upgrade-connect-log.ts'
 import { museDeviceSchema, type MuseDevice } from './muse-device.ts'
 
 const api = 'https://api.muse.ai'
-const noiseHost = 'hatch.metaaivm.com'
+const noiseHost = NOISE_UPGRADE_TARGET_HOST
 const refreshAfterMs = 3 * 60 * 60 * 1000
 
 const token = z.string().regex(/^[\x21-\x7e]+$/)
@@ -93,11 +94,22 @@ export async function getMuseVms(
     if (!item.success || !(item.data.vm_ws_url || item.data.vm_url)) return []
     const id = item.data.vm_id || item.data.vm_name
     if (!id || (vmId && id !== vmId)) return []
-    return [{ vmId: id, vmToken: item.data.vm_auth_token, isDefault: item.data.default === true }]
+    return [{
+      vmId: id,
+      vmToken: item.data.vm_auth_token,
+      isDefault: item.data.default === true,
+      fetchVmsHostMatch: fetchVmsHostMatchesTarget(item.data.vm_ws_url, item.data.vm_url),
+    }]
   })
   if (!available.length)
     throw new Error(vmId ? 'No lease for the requested VM' : 'No leased Muse VM')
   return available
     .sort((a, b) => Number(b.isDefault) - Number(a.isDefault))
-    .map(({ vmId, vmToken }) => ({ noiseHost, vmId, vmToken }))
+    .map(({ vmId, vmToken, isDefault, fetchVmsHostMatch }) => ({
+      noiseHost,
+      vmId,
+      vmToken,
+      fetchVmsHostMatch,
+      fetchVmsDefault: isDefault,
+    }))
 }

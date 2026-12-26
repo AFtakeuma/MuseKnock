@@ -1,5 +1,6 @@
 import type { Outcome } from './delivery.ts'
 import type { LinkFailureKind, LinkStage } from './link/send-detail.ts'
+import type { UpgradeConnectLogFields } from './link/upgrade-connect-log.ts'
 
 export type ClaimEmptyReason =
   | 'no_device'
@@ -24,10 +25,18 @@ export type DeliveryAlarmLog = {
   result: Outcome | null
   ms: number
   retry: boolean | null
-}
+} & Partial<UpgradeConnectLogFields>
 
 const forbiddenLogPattern =
-  /Bearer|mgst_|vm_id|session_id|noise|wss?:\/|https?:\/|same-chat|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
+  /Bearer|mgst_|vm_auth|vm_id|session_id|noise|metaaivm|hatch\.|wss?:\/|https?:\/|same-chat|local-vm-token|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
+
+export function mergeUpgradeConnectLog(
+  entry: DeliveryAlarmLog,
+  fields: UpgradeConnectLogFields | undefined,
+): DeliveryAlarmLog {
+  if (!fields) return entry
+  return { ...entry, ...fields }
+}
 
 export function deliveryAlarmLogLine(entry: DeliveryAlarmLog): string {
   return JSON.stringify(entry)

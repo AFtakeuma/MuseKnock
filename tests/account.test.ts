@@ -70,8 +70,20 @@ test('rotates the device secret before VM lookup and selects the default leased 
   )
   assert.deepEqual(paths, ['/device_token/refresh', '/fetch_vms'])
   assert.deepEqual(vms, [
-    { noiseHost: 'hatch.metaaivm.com', vmId: 'second', vmToken: 'vm-token-2' },
-    { noiseHost: 'hatch.metaaivm.com', vmId: 'first', vmToken: 'vm-token-1' },
+    {
+      noiseHost: 'hatch.metaaivm.com',
+      vmId: 'second',
+      vmToken: 'vm-token-2',
+      fetchVmsHostMatch: false,
+      fetchVmsDefault: true,
+    },
+    {
+      noiseHost: 'hatch.metaaivm.com',
+      vmId: 'first',
+      vmToken: 'vm-token-1',
+      fetchVmsHostMatch: false,
+      fetchVmsDefault: false,
+    },
   ])
 })
 

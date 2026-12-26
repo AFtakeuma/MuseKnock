@@ -6,7 +6,11 @@ import type { BrowserSetupView } from './browser-setup-page.ts'
 import { createCircuitBreaker } from './circuit-breaker.ts'
 import { CredentialStore, CredentialStoreError } from './credential-store.ts'
 import { pollDiscord, type DiscordCheckpoint } from './discord.ts'
-import { deliveryAlarmLogLine, type DeliveryAlarmLog } from './delivery-alarm-log.ts'
+import {
+  deliveryAlarmLogLine,
+  mergeUpgradeConnectLog,
+  type DeliveryAlarmLog,
+} from './delivery-alarm-log.ts'
 import { sendSideChatDetail, sideChatExists, type Vm } from './link/chat.ts'
 import type { SideChatSendDetail } from './link/send-detail.ts'
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
@@ -519,7 +523,7 @@ export class Inbox extends DurableObject<MuseBindings> {
         log.failure_kind = delivered.failureKind ?? null
         log.result = delivered.outcome
         log.ms = Date.now() - started
-        emitAlarmLog(log)
+        emitAlarmLog(mergeUpgradeConnectLog(log, delivered.upgradeConnectLog))
       } catch {
         // Delivery already finished; ignore log assembly failures.
       }

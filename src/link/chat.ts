@@ -7,6 +7,7 @@ import {
   type SideChatSendDetail,
   outcomeFromDetail,
 } from './send-detail.ts'
+import { buildUpgradeConnectLogFieldsBounded } from './upgrade-connect-log.ts'
 import {
   bodyEnvelope,
   cancelEnvelope,
@@ -17,7 +18,13 @@ import {
   ResponseFrames,
 } from './wire.ts'
 
-export type Vm = { noiseHost: string; vmId: string; vmToken: string }
+export type Vm = {
+  noiseHost: string
+  vmId: string
+  vmToken: string
+  fetchVmsHostMatch?: boolean | null
+  fetchVmsDefault?: boolean
+}
 
 const controlStream = 1
 const lookupStream = 2
@@ -333,10 +340,29 @@ async function withLinkDetail(
     })
     socket = (response as Response & { webSocket?: typeof socket }).webSocket
     if (response.status !== 101 || !socket) {
-      await response.body?.cancel()
+      let upgradeConnectLog: SideChatSendDetail['upgradeConnectLog'] | undefined
+      if (response.status !== 101) {
+        try {
+          upgradeConnectLog = await buildUpgradeConnectLogFieldsBounded(response, {
+            fetchVmsHostMatch: vm.fetchVmsHostMatch,
+            fetchVmsDefault: vm.fetchVmsDefault,
+          })
+        } catch {
+          try {
+            await response.body?.cancel()
+          } catch {
+            // Logging failed; delivery semantics stay the same.
+          }
+        }
+      } else {
+        await response.body?.cancel()
+      }
       const failureKind: LinkFailureKind =
         response.status === 101 ? 'upgrade_failed' : 'upgrade_not_101'
-      return failureAt('connect', failureKind, 'not_sent', { connectStatus: response.status })
+      return failureAt('connect', failureKind, 'not_sent', {
+        connectStatus: response.status,
+        ...(upgradeConnectLog ? { upgradeConnectLog } : {}),
+      })
     }
     socket.accept()
     return await run(socket, controller.signal)

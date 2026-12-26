@@ -1,4 +1,5 @@
 import type { Outcome } from '../delivery.ts'
+import type { UpgradeConnectLogFields } from './upgrade-connect-log.ts'
 
 export type LinkStage = 'connect' | 'handshake' | 'register' | 'lookup' | 'post' | 'complete'
 
@@ -25,6 +26,8 @@ export type SideChatSendDetail = {
   connectStatus?: number
   postStatus?: number
   failureKind?: LinkFailureKind
+  /** Present only when WebSocket upgrade returned a non-101 HTTP status. */
+  upgradeConnectLog?: UpgradeConnectLogFields
 }
 
 export function outcomeFromDetail(detail: SideChatSendDetail): Outcome {
