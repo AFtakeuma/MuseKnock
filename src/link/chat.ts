@@ -204,14 +204,16 @@ export async function sendOverLinkDetail(
           frame.ended ||
           (frame.status !== undefined && (frame.status < 200 || frame.status >= 300))
         ) {
-          return failureAt('register', 'control_closed', 'not_sent', { connectStatus })
+          return failureAt(stage, 'control_closed', failure, {
+            connectStatus: frame.status ?? connectStatus,
+          })
         }
         for (const reply of messages.push(frame.body)) {
           if (reply.event === 'link.unpaired' || reply.event === 'node.unpaired')
-            return failureAt('register', 'device_unpaired', 'not_sent', { connectStatus })
+            return failureAt(stage, 'device_unpaired', failure, { connectStatus })
           if (awaitingStream !== controlStream || reply.id !== registration || reply.method !== undefined) continue
           if (reply.error || reply.ok === false)
-            return failureAt('register', 'registration_rejected', 'not_sent', { connectStatus })
+            return failureAt(stage, 'registration_rejected', 'not_sent', { connectStatus })
           stage = 'lookup'
           awaitingStream = lookupStream
           await write(subscribeRequest(lookupStream, sessionId))

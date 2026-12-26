@@ -8,6 +8,8 @@ export type ClaimEmptyReason =
   | 'sending_busy'
   | 'minute_limit'
   | 'no_pending'
+  | 'vm_not_leased'
+  | 'retry_wait'
   | 'breaker_blocked'
   | 'not_ready'
 
@@ -21,7 +23,7 @@ export type DeliveryAlarmLog = {
   failure_kind: LinkFailureKind | null
   result: Outcome | null
   ms: number
-  attempt: number | null
+  retry: boolean | null
 }
 
 const forbiddenLogPattern =

@@ -473,10 +473,18 @@ export class Inbox extends DurableObject<MuseBindings> {
     // Recover a claimed delivery even if the isolate stops before recording the result.
     await storage.setAlarm(Date.now() + 120_000)
     let log: DeliveryAlarmLog = this.emptyAlarmLog(null, null, Date.now() - started)
+    const emitAlarmLog = (entry: DeliveryAlarmLog) => {
+      try {
+        console.log(deliveryAlarmLogLine(entry))
+      } catch {
+        // Logging must not block delivery or alarm recovery.
+      }
+    }
     try {
       const device = this.device
       if (!device) {
         log = this.emptyAlarmLog('no_device', null, Date.now() - started)
+        emitAlarmLog(log)
         return
       }
       const queue = this.queue
@@ -487,27 +495,43 @@ export class Inbox extends DurableObject<MuseBindings> {
       // Claim after discovery so a source paused while fetching leases stays suppressed.
       const event = this.queue.claim(leaseIds)
       if (!event) {
-        log.claim_empty = this.queue.explainEmptyClaim(leaseIds)
+        try {
+          log.claim_empty = this.queue.explainEmptyClaim(leaseIds)
+        } catch {
+          log.claim_empty = null
+        }
         log.ms = Date.now() - started
-        console.log(deliveryAlarmLogLine(log))
+        emitAlarmLog(log)
         return
       }
       const vm = leases.find((lease) => lease.vmId === event.vmId)!
       log.vm_leased = leaseIds.includes(event.vmId)
-      log.attempt = this.queue.deliveryAttemptNumber(event.id)
+      try {
+        log.retry = this.queue.deliveryIsRetry(event.id)
+      } catch {
+        log.retry = null
+      }
       const delivered = await this.deliver(device, vm, event)
-      log.stage = delivered.stage
-      log.connect_status = delivered.connectStatus ?? null
-      log.post_status = delivered.postStatus ?? null
-      log.failure_kind = delivered.failureKind ?? null
-      log.result = delivered.outcome
-      log.ms = Date.now() - started
-      console.log(deliveryAlarmLogLine(log))
+      try {
+        log.stage = delivered.stage
+        log.connect_status = delivered.connectStatus ?? null
+        log.post_status = delivered.postStatus ?? null
+        log.failure_kind = delivered.failureKind ?? null
+        log.result = delivered.outcome
+        log.ms = Date.now() - started
+        emitAlarmLog(log)
+      } catch {
+        // Delivery already finished; ignore log assembly failures.
+      }
     } catch {
       console.warn('Muse delivery could not complete. Check the device credentials and VM lease.')
-      log.ms = Date.now() - started
-      if (!log.lease_count && log.claim_empty === null) log.claim_empty = 'no_leases'
-      console.log(deliveryAlarmLogLine(log))
+      try {
+        log.ms = Date.now() - started
+        if (!log.lease_count && log.claim_empty === null) log.claim_empty = 'no_leases'
+        emitAlarmLog(log)
+      } catch {
+        // Ignore secondary logging failures.
+      }
     } finally {
       const wake = this.nextDeliveryAt()
       if (wake === null) await storage.deleteAlarm()
@@ -530,7 +554,7 @@ export class Inbox extends DurableObject<MuseBindings> {
       failure_kind: null,
       result: null,
       ms,
-      attempt: null,
+      retry: null,
     }
   }
 

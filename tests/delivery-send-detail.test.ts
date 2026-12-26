@@ -35,7 +35,7 @@ test('delivery alarm log omits secrets and identifiers', () => {
     failure_kind: 'post_429',
     result: 'not_sent',
     ms: 42,
-    attempt: 2,
+    retry: true,
   })
 })
 
@@ -95,6 +95,12 @@ test(
     const scenarios: [string, string, string | undefined][] = [
       ['post-rate-limited', 'not_sent', 'post_429'],
       ['lookup-reset', 'not_sent', 'stream_reset'],
+      ['register-control-close', 'not_sent', 'control_closed'],
+      ['register-control-500', 'not_sent', 'control_closed'],
+      ['register-unpaired', 'not_sent', 'device_unpaired'],
+      ['post-control-close', 'unknown', 'control_closed'],
+      ['post-control-500', 'unknown', 'control_closed'],
+      ['post-unpaired', 'unknown', 'device_unpaired'],
       ['lost-ack', 'unknown', 'aborted'],
       ['post-reset', 'unknown', 'stream_reset'],
       ['late-lookup-reset', 'sent', undefined],

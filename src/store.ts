@@ -391,6 +391,48 @@ export class DeliveryQueue {
       if (busy) return 'sending_busy'
       if (recent >= deliveriesPerMinute) return 'minute_limit'
 
+      const { queued } = this.sql
+        .exec<{ queued: number }>(
+          `
+        SELECT COUNT(*) AS queued FROM events
+        WHERE state = 'queued' AND destination = ? AND NOT ${blockedByRule}
+      `,
+          this.destination,
+        )
+        .one()
+      if (!queued) return 'no_pending'
+
+      const vmNotLeased = this.sql
+        .exec<{ present: number }>(
+          `
+        SELECT EXISTS (
+          SELECT 1 FROM events
+          WHERE state = 'queued' AND destination = ? AND NOT ${blockedByRule}
+            AND vmId IN (SELECT value FROM json_each(?))
+        ) AS present
+      `,
+          this.destination,
+          JSON.stringify(leasedVmIds),
+        )
+        .one()
+      if (!vmNotLeased.present) return 'vm_not_leased'
+
+      const retryWait = this.sql
+        .exec<{ waiting: number }>(
+          `
+        SELECT EXISTS (
+          SELECT 1 FROM events ${chatRetry}
+          WHERE state = 'queued' AND events.destination = ? AND COALESCE(r.retryAt, 0) > ?
+            AND events.vmId IN (SELECT value FROM json_each(?)) AND NOT ${blockedByRule}
+        ) AS waiting
+      `,
+          this.destination,
+          now,
+          JSON.stringify(leasedVmIds),
+        )
+        .one()
+      if (retryWait.waiting) return 'retry_wait'
+
       const event = this.sql
         .exec<{ source: string }>(
           `
@@ -411,7 +453,7 @@ export class DeliveryQueue {
     })
   }
 
-  deliveryAttemptNumber(id: string): number {
+  deliveryIsRetry(id: string): boolean {
     return this.storage.transactionSync(() => {
       const row = this.sql
         .exec<{ hasRetry: number }>(
@@ -425,7 +467,7 @@ export class DeliveryQueue {
           id,
         )
         .one()
-      return Number(row.hasRetry) + 1
+      return Number(row.hasRetry) > 0
     })
   }
 

@@ -230,12 +230,35 @@ test('an alarm waits for the active attempt or the rolling limit, then stops on 
   assert.equal(await call('nextWakeAt'), null)
 })
 
-test('explainEmptyClaim reports no_pending when the queued vm is not in the lease list', async () => {
+test('explainEmptyClaim reports vm_not_leased when the queued vm is not in the lease list', async () => {
   const call = await registeredInbox('claim-explain')
   await call('enqueue', event('waiting'))
-  assert.equal(await call('explainEmptyClaim', ['vm-b']), 'no_pending')
+  assert.equal(await call('explainEmptyClaim', ['vm-b']), 'vm_not_leased')
   const claim = await call('claim', ['vm-a'])
   assert.ok(claim.id)
+})
+
+test('explainEmptyClaim reports retry_wait while a chat is backing off', async () => {
+  const call = await registeredInbox('claim-retry-wait')
+  const { id } = await call('enqueue', event('retry-wait'))
+  const first = await call('claim')
+  assert.equal(first.id, id)
+  await call('finish', id, first.attempt, 'not_sent')
+  assert.equal(await call('explainEmptyClaim', ['vm-a']), 'retry_wait')
+  await call('age', 61_000)
+  assert.notEqual(await call('claim'), null)
+})
+
+test('deliveryIsRetry is false for the first claim and true after not_sent', async () => {
+  const call = await registeredInbox('retry-flag')
+  const { id } = await call('enqueue', event('once'))
+  const first = await call('claim')
+  assert.equal(await call('deliveryIsRetry', first.id), false)
+  await call('finish', id, first.attempt, 'not_sent')
+  await call('age', 61_000)
+  const second = await call('claim')
+  assert.equal(second.id, id)
+  assert.equal(await call('deliveryIsRetry', second.id), true)
 })
 
 test('registers existing side chats and keeps the destination of each accepted notification', async () => {
