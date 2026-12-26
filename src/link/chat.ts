@@ -2,6 +2,12 @@ import type { Outcome } from '../delivery.ts'
 import { sideChatId } from '../muse-device.ts'
 import { startNoise } from './noise.ts'
 import {
+  type LinkFailureKind,
+  type LinkStage,
+  type SideChatSendDetail,
+  outcomeFromDetail,
+} from './send-detail.ts'
+import {
   bodyEnvelope,
   cancelEnvelope,
   ControlMessages,
@@ -108,6 +114,31 @@ function chatExists(status: number | undefined) {
   throw new Error('Side chat lookup failed')
 }
 
+function failureAt(
+  stage: LinkStage,
+  failureKind: LinkFailureKind,
+  outcome: Outcome,
+  extra: Partial<SideChatSendDetail> = {},
+): SideChatSendDetail {
+  return { outcome, stage, failureKind, ...extra }
+}
+
+function classifyLinkError(stage: LinkStage, failure: Outcome, signal: AbortSignal): LinkFailureKind {
+  if (signal.aborted) return 'aborted'
+  if (stage === 'handshake') return 'handshake_failed'
+  if (failure === 'unknown') return 'unknown_error'
+  switch (stage) {
+    case 'register':
+      return 'registration_rejected'
+    case 'lookup':
+      return 'lookup_failed'
+    case 'post':
+      return 'unknown_error'
+    default:
+      return 'link_closed'
+  }
+}
+
 export async function sendOverLink(
   socket: WebSocket,
   nodeId: string,
@@ -115,9 +146,23 @@ export async function sendOverLink(
   message: string,
   signal: AbortSignal,
 ): Promise<Outcome> {
+  return outcomeFromDetail(await sendOverLinkDetail(socket, nodeId, sessionId, message, signal))
+}
+
+export async function sendOverLinkDetail(
+  socket: WebSocket,
+  nodeId: string,
+  sessionId: string,
+  message: string,
+  signal: AbortSignal,
+): Promise<SideChatSendDetail> {
+  let stage: LinkStage = 'handshake'
   let failure: Outcome = 'not_sent'
+  let connectStatus = 101
+  let postStatus: number | undefined
   try {
     const { write, read } = await openChannel(socket, signal)
+    stage = 'register'
     const registration = crypto.randomUUID()
     await write(requestEnvelope(controlStream, '/link-control', []))
     await write(
@@ -151,26 +196,34 @@ export async function sendOverLink(
     while (true) {
       const frame = await read()
       if (frame.stream !== controlStream && frame.stream !== awaitingStream) continue
-      if (frame.reset) throw new Error('Muse reset an active Link stream')
+      if (frame.reset) {
+        return failureAt(stage, 'stream_reset', failure, { connectStatus, postStatus })
+      }
       if (frame.stream === controlStream) {
         if (
           frame.ended ||
           (frame.status !== undefined && (frame.status < 200 || frame.status >= 300))
         ) {
-          throw new Error('Muse closed the control stream')
+          return failureAt(stage, 'control_closed', failure, {
+            connectStatus: frame.status ?? connectStatus,
+          })
         }
         for (const reply of messages.push(frame.body)) {
           if (reply.event === 'link.unpaired' || reply.event === 'node.unpaired')
-            throw new Error('Device unpaired')
+            return failureAt(stage, 'device_unpaired', failure, { connectStatus })
           if (awaitingStream !== controlStream || reply.id !== registration || reply.method !== undefined) continue
           if (reply.error || reply.ok === false)
-            throw new Error('Muse rejected gadget registration')
+            return failureAt(stage, 'registration_rejected', 'not_sent', { connectStatus })
+          stage = 'lookup'
           awaitingStream = lookupStream
           await write(subscribeRequest(lookupStream, sessionId))
         }
       } else if (frame.stream === lookupStream) {
-        if (!chatExists(frame.status)) return 'side_chat_missing'
+        stage = 'lookup'
+        if (!chatExists(frame.status))
+          return { outcome: 'side_chat_missing', stage: 'lookup', connectStatus }
         if (!frame.ended) await write(cancelEnvelope(lookupStream))
+        stage = 'post'
         awaitingStream = postStream
         const headers: [string, string][] = [
           ['Content-Type', 'application/json'],
@@ -197,27 +250,34 @@ export async function sendOverLink(
         // The socket now has the complete request. Retrying after a lost acknowledgement could post twice.
         failure = 'unknown'
       } else {
+        stage = 'post'
         if (frame.status !== undefined) {
           if (chatStatus !== undefined || frame.status < 100 || frame.status > 599)
-            throw new Error('Invalid Muse response status')
-          if (frame.status === 429) return 'not_sent'
+            return failureAt('post', 'invalid_response', failure, { connectStatus, postStatus })
+          if (frame.status === 429)
+            return failureAt('post', 'post_429', 'not_sent', { connectStatus, postStatus: 429 })
           chatStatus = frame.status
+          postStatus = frame.status
         }
         chatBytes += frame.body.length
         if (chatStatus === undefined || chatBytes > 1024 * 1024)
-          throw new Error('Invalid Muse response body')
+          return failureAt('post', 'invalid_response', failure, { connectStatus, postStatus })
         acknowledgement += decoder.decode(frame.body, { stream: !frame.ended })
         if (frame.ended) {
-          if (chatStatus < 200 || chatStatus >= 300) return 'unknown'
+          stage = 'complete'
+          if (chatStatus < 200 || chatStatus >= 300)
+            return { outcome: 'unknown', stage: 'complete', connectStatus, postStatus }
           const reply: unknown = JSON.parse(acknowledgement)
-          return reply !== null && typeof reply === 'object' && !Array.isArray(reply)
+          const outcome = reply !== null && typeof reply === 'object' && !Array.isArray(reply)
             ? 'sent'
             : 'unknown'
+          return { outcome, stage: 'complete', connectStatus, postStatus }
         }
       }
     }
   } catch {
-    return failure
+    const failureKind = classifyLinkError(stage, failure, signal)
+    return { outcome: failure, stage, connectStatus, postStatus, failureKind }
   }
 }
 
@@ -255,20 +315,68 @@ async function withLink<T>(
   }
 }
 
+async function withLinkDetail(
+  vm: Vm,
+  timeout: number,
+  run: (socket: WebSocket, signal: AbortSignal) => Promise<SideChatSendDetail>,
+): Promise<SideChatSendDetail> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeout)
+  let socket: (WebSocket & { accept(): void }) | undefined
+  try {
+    const url = new URL('https://' + vm.noiseHost + '/v1/noise')
+    url.searchParams.set('vm_id', vm.vmId)
+    const response = await fetch(url, {
+      headers: { Upgrade: 'websocket', Authorization: 'Bearer ' + vm.vmToken },
+      redirect: 'manual',
+      signal: controller.signal,
+    })
+    socket = (response as Response & { webSocket?: typeof socket }).webSocket
+    if (response.status !== 101 || !socket) {
+      await response.body?.cancel()
+      const failureKind: LinkFailureKind =
+        response.status === 101 ? 'upgrade_failed' : 'upgrade_not_101'
+      return failureAt('connect', failureKind, 'not_sent', { connectStatus: response.status })
+    }
+    socket.accept()
+    return await run(socket, controller.signal)
+  } catch {
+    if (controller.signal.aborted) {
+      return failureAt('connect', 'link_timeout', 'not_sent')
+    }
+    return failureAt('connect', 'upgrade_failed', 'not_sent')
+  } finally {
+    clearTimeout(timer)
+    controller.abort()
+    try {
+      if (socket && socket.readyState < 2) socket.close(1000)
+    } catch {
+      // The peer may have closed while this Worker was finishing the receipt.
+    }
+  }
+}
+
 export async function sendSideChat(
   vm: Vm,
   nodeId: string,
   sessionId: string,
   message: string,
 ): Promise<Outcome> {
-  if (!nodeId || !sideChatId.test(sessionId)) return 'not_sent'
-  try {
-    return await withLink(vm, 75_000, (socket, signal) =>
-      sendOverLink(socket, nodeId, sessionId, message, signal),
-    )
-  } catch {
-    return 'not_sent'
+  return outcomeFromDetail(await sendSideChatDetail(vm, nodeId, sessionId, message))
+}
+
+export async function sendSideChatDetail(
+  vm: Vm,
+  nodeId: string,
+  sessionId: string,
+  message: string,
+): Promise<SideChatSendDetail> {
+  if (!nodeId || !sideChatId.test(sessionId)) {
+    return failureAt('connect', 'invalid_session', 'not_sent')
   }
+  return await withLinkDetail(vm, 75_000, (socket, signal) =>
+    sendOverLinkDetail(socket, nodeId, sessionId, message, signal),
+  )
 }
 
 export function sideChatExists(vm: Vm, sessionId: string): Promise<boolean> {

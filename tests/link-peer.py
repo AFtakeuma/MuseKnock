@@ -52,6 +52,15 @@ async def verify(socket, events, lookups):
     await vm.send_message({"type": "res", "id": registration["id"], "ok": not reject})
     if reject:
         return
+    if socket.request.path == "/register-control-close":
+        await vm.send_frame(ServiceFrame.response(vm.stream_id, ApplicationResponse(status=200, end_body=True)))
+        return
+    if socket.request.path == "/register-control-500":
+        await vm.send_frame(ServiceFrame.response(vm.stream_id, ApplicationResponse(status=500)))
+        return
+    if socket.request.path == "/register-unpaired":
+        await vm.send_message({"type": "event", "event": "link.unpaired"})
+        return
     check = await vm.next_frame()
     assert check.kind == "request" and check.value.path == "/chat/subscribe"
     session = json.loads(check.value.body)["session_id"]
@@ -101,6 +110,15 @@ async def verify(socket, events, lookups):
         "session_id": "same-chat",
         "device_id": "test-123abc", "output_modality": "text",
     }
+    if socket.request.path == "/post-control-close":
+        await vm.send_frame(ServiceFrame.response(vm.stream_id, ApplicationResponse(status=200, end_body=True)))
+        return
+    if socket.request.path == "/post-control-500":
+        await vm.send_frame(ServiceFrame.response(vm.stream_id, ApplicationResponse(status=500)))
+        return
+    if socket.request.path == "/post-unpaired":
+        await vm.send_message({"type": "event", "event": "link.unpaired"})
+        return
     if socket.request.path == "/lost-ack":
         return
     if socket.request.path in ("/post-rate-limited", "/post-unavailable"):
