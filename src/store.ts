@@ -1,4 +1,5 @@
 import type { BreakerStatus, CircuitBreaker, SuppressionReason } from './circuit-breaker.ts'
+import type { ClaimEmptyReason } from './delivery-alarm-log.ts'
 import type { Claim, Delivery, Outcome } from './delivery.ts'
 
 export type HookEvent = Omit<Delivery, 'id'> & {
@@ -370,6 +371,61 @@ export class DeliveryQueue {
         return { ...event, attempt }
       }
       return this.breaker ? this.breaker.authorize(event.source, attempt, now, grant) : grant()
+    })
+  }
+
+  explainEmptyClaim(leasedVmIds: string[]): ClaimEmptyReason {
+    if (!leasedVmIds.length) return 'no_leases'
+    if (this.invalidBreaker) return 'invalid_breaker'
+    return this.storage.transactionSync(() => {
+      const now = Date.now()
+      this.prune(now)
+      const { busy, recent } = this.sql
+        .exec<{ busy: number; recent: number }>(
+          `
+        SELECT EXISTS (SELECT 1 FROM events WHERE state = 'sending') AS busy,
+          (SELECT COUNT(*) FROM authorizations) AS recent
+      `,
+        )
+        .one()
+      if (busy) return 'sending_busy'
+      if (recent >= deliveriesPerMinute) return 'minute_limit'
+
+      const event = this.sql
+        .exec<{ source: string }>(
+          `
+        SELECT source
+        FROM events ${chatRetry}
+        WHERE state = 'queued' AND events.destination = ? AND COALESCE(r.retryAt, 0) <= ?
+          AND events.vmId IN (SELECT value FROM json_each(?)) AND NOT ${blockedByRule}
+        ORDER BY MAX(createdAt, COALESCE(r.retryAt, 0)), createdAt, events.rowid LIMIT 1
+      `,
+          this.destination,
+          now,
+          JSON.stringify(leasedVmIds),
+        )
+        .toArray()[0]
+      if (!event) return 'no_pending'
+      if (this.breaker?.wouldBlock(event.source)) return 'breaker_blocked'
+      return 'no_pending'
+    })
+  }
+
+  deliveryAttemptNumber(id: string): number {
+    return this.storage.transactionSync(() => {
+      const row = this.sql
+        .exec<{ hasRetry: number }>(
+          `
+        SELECT EXISTS (
+          SELECT 1 FROM delivery_retries r
+          INNER JOIN events e ON e.destination = r.destination AND e.vmId = r.vmId AND e.sessionId = r.sessionId
+          WHERE e.id = ?
+        ) AS hasRetry
+      `,
+          id,
+        )
+        .one()
+      return Number(row.hasRetry) + 1
     })
   }
 

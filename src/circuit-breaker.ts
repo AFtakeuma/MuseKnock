@@ -134,6 +134,10 @@ export class CircuitBreaker {
     if (reason) this.suppressQueued(reason, id)
   }
 
+  wouldBlock(source: string): boolean {
+    return this.blocked(source) !== undefined
+  }
+
   authorize<T>(source: string, attempt: string, now: number, next: () => T): T | null {
     if (!this.config) return null
     const reason = this.blocked(source)
